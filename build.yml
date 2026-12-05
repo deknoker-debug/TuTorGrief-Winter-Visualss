@@ -1,0 +1,907 @@
+name: build
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.12
+      - name: Write project files
+        run: |
+          mkdir -p src/main/java/com/tutorgrief/winter src/main/resources
+          cat > build.gradle <<'EOF_FILE'
+          plugins {
+              id 'fabric-loom' version '1.9-SNAPSHOT'
+              id 'maven-publish'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          repositories {
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+
+              filesMatching("fabric.mod.json") {
+                  expand "version": inputs.properties.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 21
+          }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          minecraft_version=1.21.4
+          yarn_mappings=1.21.4+build.8
+          loader_version=0.16.10
+
+          mod_version=1.2.0
+          maven_group=com.tutorgrief
+          archives_base_name=tutorgrief-winter-visuals
+
+          fabric_version=0.119.2+1.21.4
+          EOF_FILE
+          cat > settings.gradle <<'EOF_FILE'
+          pluginManagement {
+              repositories {
+                  maven {
+                      name = 'Fabric'
+                      url = 'https://maven.fabricmc.net/'
+                  }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          rootProject.name = 'tutorgrief-winter-visuals'
+          EOF_FILE
+          cat > src/main/resources/fabric.mod.json <<'EOF_FILE'
+          {
+              "schemaVersion": 1,
+              "id": "tutorgrief_winter_visuals",
+              "version": "${version}",
+              "name": "TuTorGrief Winter Visuals",
+              "description": "Client-side winter ambience: falling snow in every Overworld biome, plus a small HUD.",
+              "authors": ["TuTorGrief"],
+              "environment": "client",
+              "entrypoints": {
+                  "client": ["com.tutorgrief.winter.TuTorGriefWinterVisuals"]
+              },
+              "depends": {
+                  "fabricloader": ">=0.16.0",
+                  "minecraft": "1.21.4",
+                  "java": ">=21",
+                  "fabric-api": "*"
+              }
+          }
+          EOF_FILE
+          cat > src/main/java/com/tutorgrief/winter/TuTorGriefWinterVisuals.java <<'EOF_FILE'
+          package com.tutorgrief.winter;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.message.v1.ClientSendMessageEvents;
+          import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+
+          public final class TuTorGriefWinterVisuals implements ClientModInitializer {
+              @Override
+              public void onInitializeClient() {
+                  Hud.load();
+
+                  ClientTickEvents.END_CLIENT_TICK.register(client -> {
+                      Snow.tick(client);
+                      Hud.tick(client);
+                      // the editor opens one tick after the command, so the chat screen can close first
+                      if (Hud.takeEditorRequest() && client.player != null) {
+                          client.setScreen(new HudEditorScreen());
+                      }
+                  });
+
+                  // messages starting with "." are mod commands and are not sent to the server
+                  ClientSendMessageEvents.ALLOW_CHAT.register(message -> !Commands.handle(message));
+
+                  HudRenderCallback.EVENT.register(Hud::render);
+              }
+          }
+          EOF_FILE
+          cat > src/main/java/com/tutorgrief/winter/Snow.java <<'EOF_FILE'
+          package com.tutorgrief.winter;
+
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.particle.ParticleTypes;
+          import net.minecraft.world.World;
+
+          import java.util.concurrent.ThreadLocalRandom;
+
+          /** Client-only ambient snowfall. It does not change server weather or gameplay. */
+          public final class Snow {
+              private static final int PARTICLES_PER_TICK = 3;
+              private static final double SPAWN_RADIUS = 12.0;
+              private static final double HEIGHT_ABOVE_PLAYER = 10.0;
+
+              private static boolean enabled = true;
+
+              private Snow() {
+              }
+
+              public static boolean isEnabled() {
+                  return enabled;
+              }
+
+              public static boolean toggle() {
+                  enabled = !enabled;
+                  return enabled;
+              }
+
+              public static void tick(MinecraftClient client) {
+                  if (!enabled || client.player == null || client.world == null || client.isPaused()) {
+                      return;
+                  }
+
+                  // Snow is limited to the Overworld; it appears in every biome
+                  // and does not depend on the server's weather.
+                  if (!client.world.getRegistryKey().equals(World.OVERWORLD)) {
+                      return;
+                  }
+
+                  ThreadLocalRandom random = ThreadLocalRandom.current();
+                  double px = client.player.getX();
+                  double py = client.player.getY();
+                  double pz = client.player.getZ();
+
+                  for (int i = 0; i < PARTICLES_PER_TICK; i++) {
+                      double x = px + (random.nextDouble() * 2.0 - 1.0) * SPAWN_RADIUS;
+                      double z = pz + (random.nextDouble() * 2.0 - 1.0) * SPAWN_RADIUS;
+                      double y = py + random.nextDouble() * HEIGHT_ABOVE_PLAYER;
+                      double vx = (random.nextDouble() - 0.5) * 0.015;
+                      double vz = (random.nextDouble() - 0.5) * 0.015;
+
+                      client.world.addParticle(ParticleTypes.SNOWFLAKE, x, y, z, vx, -0.035, vz);
+                  }
+              }
+          }
+          EOF_FILE
+          cat > src/main/java/com/tutorgrief/winter/Widget.java <<'EOF_FILE'
+          package com.tutorgrief.winter;
+
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.font.TextRenderer;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.network.ClientPlayerEntity;
+
+          import java.util.List;
+
+          /** One HUD panel: a title, some text lines and an optional custom painter. */
+          public final class Widget {
+              public enum Anchor { LEFT, RIGHT, CENTER }
+
+              /** Returns the lines to show, or null to hide the widget. */
+              public interface Lines {
+                  List<String> get(MinecraftClient mc, ClientPlayerEntity player);
+              }
+
+              /** Draws extra things (items, bars) under the text lines. */
+              public interface Painter {
+                  void draw(DrawContext c, TextRenderer f, int x, int y, MinecraftClient mc, ClientPlayerEntity player);
+              }
+
+              public final String name;
+              public final String title;
+              public final Anchor anchor;
+              final Lines lines;
+              final List<String> preview;
+              int minWidth;
+              int extraHeight;
+              Painter painter;
+
+              public boolean enabled = true;
+              /** Position in HUD pixels; -1 means "default place". */
+              public int x = -1;
+              public int y = -1;
+              /** Bounds from the last frame (used by the editor). */
+              public int bx, by, bw, bh;
+
+              public Widget(String name, String title, Anchor anchor, Lines lines, List<String> preview) {
+                  this.name = name;
+                  this.title = title;
+                  this.anchor = anchor;
+                  this.lines = lines;
+                  this.preview = preview;
+              }
+
+              public Widget extra(int minWidth, int extraHeight, Painter painter) {
+                  this.minWidth = minWidth;
+                  this.extraHeight = extraHeight;
+                  this.painter = painter;
+                  return this;
+              }
+          }
+          EOF_FILE
+          cat > src/main/java/com/tutorgrief/winter/Hud.java <<'EOF_FILE'
+          package com.tutorgrief.winter;
+
+          import com.google.gson.GsonBuilder;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.font.TextRenderer;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.network.ClientPlayerEntity;
+          import net.minecraft.client.network.PlayerListEntry;
+          import net.minecraft.client.render.RenderTickCounter;
+          import net.minecraft.entity.EquipmentSlot;
+          import net.minecraft.entity.effect.StatusEffectInstance;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.item.Item;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.item.Items;
+          import net.minecraft.util.math.Vec3d;
+          import net.minecraft.world.World;
+
+          import java.io.IOException;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.time.LocalTime;
+          import java.time.format.DateTimeFormatter;
+          import java.util.ArrayList;
+          import java.util.Collection;
+          import java.util.Collections;
+          import java.util.List;
+
+          /** HUD manager: draggable widgets, themes, scale, notifications and a saved config. */
+          public final class Hud {
+              public static final String NAME = "TuTorGrief";
+              public static final List<String> THEMES = List.of("cyan", "red", "purple", "green", "gold", "rainbow");
+
+              private static final int BACKGROUND = 0x90101018;
+              private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm");
+
+              private static final class Note {
+                  final String text;
+                  final long time;
+
+                  Note(String text, long time) {
+                      this.text = text;
+                      this.time = time;
+                  }
+              }
+
+              private static final List<Widget> WIDGETS = buildWidgets();
+              private static final List<Note> NOTES = new ArrayList<>();
+
+              private static String theme = "cyan";
+              private static float scale = 1.0f;
+              private static boolean editorRequested;
+
+              private static Vec3d lastPos;
+              private static double bps;
+
+              private Hud() {
+              }
+
+              // ---------------------------------------------------------------- widgets
+
+              private static List<Widget> buildWidgets() {
+                  List<Widget> list = new ArrayList<>();
+
+                  list.add(new Widget("watermark", NAME, Widget.Anchor.LEFT, (mc, p) -> {
+                      List<String> l = new ArrayList<>();
+                      l.add(p.getName().getString() + " | " + mc.getCurrentFps() + " fps | " + ping(mc, p) + " ms | " + LocalTime.now().format(TIME));
+                      String server = mc.getCurrentServerEntry() != null ? mc.getCurrentServerEntry().address : "Singleplayer";
+                      l.add("§7" + server);
+                      return l;
+                  }, List.of("Nick | 60 fps | 20 ms | 12:00", "§7Singleplayer")));
+
+                  list.add(new Widget("coords", "Coords", Widget.Anchor.LEFT, (mc, p) -> {
+                      List<String> l = new ArrayList<>();
+                      int x = (int) Math.floor(p.getX());
+                      int y = (int) Math.floor(p.getY());
+                      int z = (int) Math.floor(p.getZ());
+                      l.add("XYZ: " + x + " " + y + " " + z);
+                      l.add("Facing: " + p.getHorizontalFacing().asString());
+                      if (mc.world.getRegistryKey().equals(World.OVERWORLD)) {
+                          l.add("§cNether:§r " + (x / 8) + " " + (z / 8));
+                      } else if (mc.world.getRegistryKey().equals(World.NETHER)) {
+                          l.add("§aOverworld:§r " + (x * 8) + " " + (z * 8));
+                      }
+                      return l;
+                  }, List.of("XYZ: 0 64 0", "Facing: north")));
+
+                  list.add(new Widget("bps", "Speed", Widget.Anchor.LEFT,
+                          (mc, p) -> List.of(String.format("%.2f blocks/s", bps)),
+                          List.of("0.00 blocks/s")));
+
+                  list.add(new Widget("potions", "Potions", Widget.Anchor.RIGHT, (mc, p) -> {
+                      Collection<StatusEffectInstance> effects = p.getStatusEffects();
+                      if (effects.isEmpty()) return null;
+                      List<String> l = new ArrayList<>();
+                      for (StatusEffectInstance e : effects) {
+                          String name = e.getEffectType().value().getName().getString();
+                          String time = e.isInfinite() ? "**" : formatTime(e.getDuration() / 20);
+                          l.add(name + " " + (e.getAmplifier() + 1) + "  " + time);
+                      }
+                      return l;
+                  }, List.of("Speed 2  1:30")));
+
+                  list.add(new Widget("armor", "Armor", Widget.Anchor.RIGHT,
+                          (mc, p) -> new ArrayList<String>(),
+                          new ArrayList<String>()).extra(72, 18, (c, f, x, y, mc, p) -> {
+                      EquipmentSlot[] slots = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
+                      for (int i = 0; i < slots.length; i++) {
+                          ItemStack stack = p.getEquippedStack(slots[i]);
+                          if (stack.isEmpty()) continue;
+                          c.drawItem(stack, x + i * 18, y);
+                          c.drawStackOverlay(f, stack, x + i * 18, y);
+                      }
+                  }));
+
+                  list.add(new Widget("totems", "Totems", Widget.Anchor.RIGHT, (mc, p) -> {
+                      int n = count(p, Items.TOTEM_OF_UNDYING);
+                      return List.of(color(n) + n + "§r totems");
+                  }, List.of("2 totems")));
+
+                  list.add(new Widget("items", "Items", Widget.Anchor.RIGHT, (mc, p) -> {
+                      int crystals = count(p, Items.END_CRYSTAL);
+                      int gapples = count(p, Items.GOLDEN_APPLE, Items.ENCHANTED_GOLDEN_APPLE);
+                      int exp = count(p, Items.EXPERIENCE_BOTTLE);
+                      int obsidian = count(p, Items.OBSIDIAN);
+                      return List.of(
+                              "Crystals: " + color(crystals) + crystals,
+                              "Gapples: " + color(gapples) + gapples,
+                              "Exp: " + color(exp) + exp,
+                              "Obsidian: " + color(obsidian) + obsidian);
+                  }, List.of("Crystals: 64", "Gapples: 16", "Exp: 32", "Obsidian: 64")));
+
+                  list.add(new Widget("target", "Target", Widget.Anchor.CENTER, (mc, p) -> {
+                      PlayerEntity t = nearestPlayer(mc, p, 6.0);
+                      if (t == null) return null;
+                      float hp = t.getHealth() + t.getAbsorptionAmount();
+                      float max = Math.max(1f, t.getMaxHealth());
+                      List<String> l = new ArrayList<>();
+                      l.add(t.getName().getString());
+                      l.add(String.format("HP: %.1f / %.0f", hp, max));
+                      l.add(String.format("Dist: %.1f", p.distanceTo(t)));
+                      return l;
+                  }, List.of("Player", "HP: 20.0 / 20", "Dist: 3.0")).extra(90, 6, (c, f, x, y, mc, p) -> {
+                      PlayerEntity t = nearestPlayer(mc, p, 6.0);
+                      if (t == null) return;
+                      float hp = t.getHealth() + t.getAbsorptionAmount();
+                      float ratio = Math.max(0f, Math.min(1f, hp / Math.max(1f, t.getMaxHealth())));
+                      int color = ratio > 0.6f ? 0xFF55FF55 : ratio > 0.3f ? 0xFFFFD34D : 0xFFFF5555;
+                      c.fill(x, y, x + 80, y + 3, 0x90000000);
+                      c.fill(x, y, x + (int) (80 * ratio), y + 3, color);
+                  }));
+
+                  return list;
+              }
+
+              public static List<Widget> widgets() {
+                  return Collections.unmodifiableList(WIDGETS);
+              }
+
+              public static Widget find(String name) {
+                  for (Widget w : WIDGETS) {
+                      if (w.name.equalsIgnoreCase(name)) return w;
+                  }
+                  return null;
+              }
+
+              /** @return the new state, or null if there is no such widget */
+              public static Boolean toggle(String name) {
+                  Widget w = find(name);
+                  if (w == null) return null;
+                  w.enabled = !w.enabled;
+                  save();
+                  return w.enabled;
+              }
+
+              public static String status() {
+                  StringBuilder sb = new StringBuilder();
+                  for (Widget w : WIDGETS) {
+                      if (sb.length() > 0) sb.append(' ');
+                      sb.append(w.enabled ? "§a" : "§7").append(w.name).append("§r");
+                  }
+                  return sb.toString();
+              }
+
+              // ---------------------------------------------------------------- settings
+
+              public static boolean setTheme(String name) {
+                  String key = name.toLowerCase();
+                  if (!THEMES.contains(key)) return false;
+                  theme = key;
+                  save();
+                  return true;
+              }
+
+              public static float getScale() {
+                  return scale;
+              }
+
+              public static void setScale(float value) {
+                  scale = Math.max(0.5f, Math.min(2.0f, value));
+                  save();
+              }
+
+              public static void resetPositions() {
+                  for (Widget w : WIDGETS) {
+                      w.x = -1;
+                      w.y = -1;
+                  }
+                  save();
+              }
+
+              public static void requestEditor() {
+                  editorRequested = true;
+              }
+
+              /** Called every tick; returns true once after .hud edit was typed. */
+              public static boolean takeEditorRequest() {
+                  boolean r = editorRequested;
+                  editorRequested = false;
+                  return r;
+              }
+
+              public static void notify(String text) {
+                  NOTES.add(new Note(text, System.currentTimeMillis()));
+                  while (NOTES.size() > 5) NOTES.remove(0);
+              }
+
+              // ---------------------------------------------------------------- config
+
+              private static Path file() {
+                  return FabricLoader.getInstance().getConfigDir().resolve("tutorgrief_winter_hud.json");
+              }
+
+              public static void load() {
+                  try {
+                      Path f = file();
+                      if (!Files.exists(f)) return;
+                      JsonObject o = JsonParser.parseString(Files.readString(f)).getAsJsonObject();
+                      if (o.has("theme") && THEMES.contains(o.get("theme").getAsString())) theme = o.get("theme").getAsString();
+                      if (o.has("scale")) scale = Math.max(0.5f, Math.min(2.0f, o.get("scale").getAsFloat()));
+                      if (o.has("widgets")) {
+                          JsonObject ws = o.getAsJsonObject("widgets");
+                          for (Widget w : WIDGETS) {
+                              if (!ws.has(w.name)) continue;
+                              JsonObject j = ws.getAsJsonObject(w.name);
+                              if (j.has("enabled")) w.enabled = j.get("enabled").getAsBoolean();
+                              if (j.has("x")) w.x = j.get("x").getAsInt();
+                              if (j.has("y")) w.y = j.get("y").getAsInt();
+                          }
+                      }
+                  } catch (Exception ignored) {
+                      // a broken config file is simply ignored
+                  }
+              }
+
+              public static void save() {
+                  try {
+                      Path f = file();
+                      Files.createDirectories(f.getParent());
+                      JsonObject o = new JsonObject();
+                      o.addProperty("theme", theme);
+                      o.addProperty("scale", scale);
+                      JsonObject ws = new JsonObject();
+                      for (Widget w : WIDGETS) {
+                          JsonObject j = new JsonObject();
+                          j.addProperty("enabled", w.enabled);
+                          j.addProperty("x", w.x);
+                          j.addProperty("y", w.y);
+                          ws.add(w.name, j);
+                      }
+                      o.add("widgets", ws);
+                      Files.writeString(f, new GsonBuilder().setPrettyPrinting().create().toJson(o));
+                  } catch (IOException ignored) {
+                      // saving is best effort
+                  }
+              }
+
+              // ---------------------------------------------------------------- per tick
+
+              public static void tick(MinecraftClient mc) {
+                  ClientPlayerEntity p = mc.player;
+                  if (p == null) {
+                      lastPos = null;
+                      bps = 0;
+                      return;
+                  }
+                  Vec3d now = p.getPos();
+                  if (lastPos != null) {
+                      double dx = now.x - lastPos.x;
+                      double dz = now.z - lastPos.z;
+                      bps = bps * 0.8 + Math.sqrt(dx * dx + dz * dz) * 20.0 * 0.2;
+                  }
+                  lastPos = now;
+              }
+
+              // ---------------------------------------------------------------- rendering
+
+              private static int accent(int index) {
+                  return switch (theme) {
+                      case "red" -> 0xFFFF5555;
+                      case "purple" -> 0xFFB58CFF;
+                      case "green" -> 0xFF55FF88;
+                      case "gold" -> 0xFFFFC54D;
+                      case "rainbow" -> java.awt.Color.HSBtoRGB(((System.currentTimeMillis() / 15 + index * 25L) % 360) / 360f, 0.55f, 1.0f);
+                      default -> 0xFF7FD7FF;
+                  };
+              }
+
+              /** Normal in-game HUD (hidden while the editor is open, it draws the widgets itself). */
+              public static void render(DrawContext c, RenderTickCounter tickCounter) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (mc.options.hudHidden || mc.getDebugHud().shouldShowDebugHud() || mc.currentScreen instanceof HudEditorScreen) {
+                      return;
+                  }
+                  renderWidgets(c, false);
+                  renderNotes(c, mc);
+              }
+
+              public static void renderWidgets(DrawContext c, boolean editing) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  ClientPlayerEntity p = mc.player;
+                  if (p == null || mc.world == null) return;
+
+                  TextRenderer f = mc.textRenderer;
+                  int hudW = (int) (c.getScaledWindowWidth() / scale);
+                  int hudH = (int) (c.getScaledWindowHeight() / scale);
+
+                  c.getMatrices().push();
+                  c.getMatrices().scale(scale, scale, 1.0f);
+
+                  int leftY = 4;
+                  int rightY = 4;
+                  int index = 0;
+
+                  for (Widget w : WIDGETS) {
+                      w.bw = 0;
+                      if (!w.enabled && !editing) continue;
+
+                      List<String> lines = w.lines.get(mc, p);
+                      if (lines == null) {
+                          if (!editing) continue;
+                          lines = w.preview;
+                      }
+
+                      int textWidth = f.getWidth(w.title);
+                      for (String s : lines) {
+                          textWidth = Math.max(textWidth, f.getWidth(s));
+                      }
+                      int width = Math.max(textWidth, w.minWidth) + 10;
+                      int height = 14 + lines.size() * 10 + w.extraHeight + 2;
+
+                      int x = w.x;
+                      int y = w.y;
+                      if (x < 0 || y < 0) {
+                          switch (w.anchor) {
+                              case LEFT -> {
+                                  x = 4;
+                                  y = leftY;
+                                  leftY += height + 3;
+                              }
+                              case RIGHT -> {
+                                  x = hudW - width - 4;
+                                  y = rightY;
+                                  rightY += height + 3;
+                              }
+                              default -> {
+                                  x = hudW / 2 + 14;
+                                  y = hudH / 2 + 14;
+                              }
+                          }
+                      }
+                      x = Math.max(0, Math.min(x, hudW - width));
+                      y = Math.max(0, Math.min(y, hudH - height));
+                      w.bx = x;
+                      w.by = y;
+                      w.bw = width;
+                      w.bh = height;
+
+                      int accent = accent(index++);
+                      c.fill(x, y, x + width, y + height, BACKGROUND);
+                      c.fill(x, y, x + width, y + 1, accent);
+                      c.drawTextWithShadow(f, w.title, x + 5, y + 3, accent);
+                      int ty = y + 14;
+                      for (String s : lines) {
+                          c.drawTextWithShadow(f, s, x + 5, ty, 0xFFFFFFFF);
+                          ty += 10;
+                      }
+                      if (w.painter != null) {
+                          w.painter.draw(c, f, x + 5, ty, mc, p);
+                      }
+
+                      if (editing) {
+                          c.fill(x - 1, y - 1, x + width + 1, y, accent);
+                          c.fill(x - 1, y + height, x + width + 1, y + height + 1, accent);
+                          c.fill(x - 1, y, x, y + height, accent);
+                          c.fill(x + width, y, x + width + 1, y + height, accent);
+                          if (!w.enabled) {
+                              c.fill(x, y, x + width, y + height, 0xB0000000);
+                              c.drawTextWithShadow(f, "OFF", x + width / 2 - f.getWidth("OFF") / 2, y + height / 2 - 4, 0xFFFF5555);
+                          }
+                      }
+                  }
+
+                  c.getMatrices().pop();
+              }
+
+              private static void renderNotes(DrawContext c, MinecraftClient mc) {
+                  long now = System.currentTimeMillis();
+                  NOTES.removeIf(n -> now - n.time > 2500);
+                  TextRenderer f = mc.textRenderer;
+                  int y = c.getScaledWindowHeight() - 52;
+                  for (int i = NOTES.size() - 1; i >= 0; i--) {
+                      String text = NOTES.get(i).text;
+                      int w = f.getWidth(text) + 10;
+                      int x = c.getScaledWindowWidth() - w - 6;
+                      c.fill(x, y, x + w, y + 14, BACKGROUND);
+                      c.fill(x, y, x + 2, y + 14, accent(i));
+                      c.drawTextWithShadow(f, text, x + 6, y + 3, 0xFFFFFFFF);
+                      y -= 17;
+                  }
+              }
+
+              // ---------------------------------------------------------------- helpers
+
+              private static int ping(MinecraftClient mc, ClientPlayerEntity p) {
+                  PlayerListEntry entry = mc.getNetworkHandler() == null ? null : mc.getNetworkHandler().getPlayerListEntry(p.getUuid());
+                  return entry == null ? 0 : entry.getLatency();
+              }
+
+              private static int count(ClientPlayerEntity p, Item... items) {
+                  int n = 0;
+                  for (int i = 0; i < p.getInventory().size(); i++) {
+                      ItemStack s = p.getInventory().getStack(i);
+                      for (Item item : items) {
+                          if (s.isOf(item)) n += s.getCount();
+                      }
+                  }
+                  return n;
+              }
+
+              private static String color(int n) {
+                  return n > 0 ? "§a" : "§c";
+              }
+
+              private static PlayerEntity nearestPlayer(MinecraftClient mc, ClientPlayerEntity self, double range) {
+                  PlayerEntity best = null;
+                  double bestDist = range;
+                  for (PlayerEntity other : mc.world.getPlayers()) {
+                      if (other == self || !other.isAlive()) continue;
+                      double d = self.distanceTo(other);
+                      if (d <= bestDist) {
+                          bestDist = d;
+                          best = other;
+                      }
+                  }
+                  return best;
+              }
+
+              private static String formatTime(int seconds) {
+                  return (seconds / 60) + ":" + String.format("%02d", seconds % 60);
+              }
+          }
+          EOF_FILE
+          cat > src/main/java/com/tutorgrief/winter/HudEditorScreen.java <<'EOF_FILE'
+          package com.tutorgrief.winter;
+
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.text.Text;
+          import org.lwjgl.glfw.GLFW;
+
+          import java.util.List;
+
+          /** Screen for moving widgets: drag with the mouse/finger, right click toggles a widget, R resets. */
+          public class HudEditorScreen extends Screen {
+              private Widget dragging;
+              private int grabX;
+              private int grabY;
+
+              public HudEditorScreen() {
+                  super(Text.literal("HUD Editor"));
+              }
+
+              @Override
+              public void render(DrawContext c, int mouseX, int mouseY, float delta) {
+                  c.fill(0, 0, this.width, this.height, 0x66000000);
+                  Hud.renderWidgets(c, true);
+                  c.drawCenteredTextWithShadow(this.textRenderer, "Drag: move  |  Right click: on/off  |  R: reset  |  Esc: save", this.width / 2, 6, 0xFFFFFFFF);
+              }
+
+              @Override
+              public boolean mouseClicked(double mx, double my, int button) {
+                  double hx = mx / Hud.getScale();
+                  double hy = my / Hud.getScale();
+                  List<Widget> list = Hud.widgets();
+                  for (int i = list.size() - 1; i >= 0; i--) {
+                      Widget w = list.get(i);
+                      if (w.bw > 0 && hx >= w.bx && hx <= w.bx + w.bw && hy >= w.by && hy <= w.by + w.bh) {
+                          if (button == 0) {
+                              dragging = w;
+                              grabX = (int) (hx - w.bx);
+                              grabY = (int) (hy - w.by);
+                              w.x = w.bx;
+                              w.y = w.by;
+                          } else if (button == 1) {
+                              w.enabled = !w.enabled;
+                              Hud.save();
+                          }
+                          return true;
+                      }
+                  }
+                  return super.mouseClicked(mx, my, button);
+              }
+
+              @Override
+              public boolean mouseDragged(double mx, double my, int button, double dx, double dy) {
+                  if (dragging != null && button == 0) {
+                      dragging.x = (int) (mx / Hud.getScale()) - grabX;
+                      dragging.y = (int) (my / Hud.getScale()) - grabY;
+                      return true;
+                  }
+                  return super.mouseDragged(mx, my, button, dx, dy);
+              }
+
+              @Override
+              public boolean mouseReleased(double mx, double my, int button) {
+                  if (dragging != null) {
+                      dragging = null;
+                      Hud.save();
+                      return true;
+                  }
+                  return super.mouseReleased(mx, my, button);
+              }
+
+              @Override
+              public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+                  if (keyCode == GLFW.GLFW_KEY_R) {
+                      Hud.resetPositions();
+                      return true;
+                  }
+                  return super.keyPressed(keyCode, scanCode, modifiers);
+              }
+
+              @Override
+              public boolean shouldPause() {
+                  return false;
+              }
+
+              @Override
+              public void removed() {
+                  Hud.save();
+              }
+          }
+          EOF_FILE
+          cat > src/main/java/com/tutorgrief/winter/Commands.java <<'EOF_FILE'
+          package com.tutorgrief.winter;
+
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.text.Text;
+
+          /** Chat commands that start with a dot: .snow, .hud, .help */
+          public final class Commands {
+              private Commands() {
+              }
+
+              /** @return true if the message was a command and must not be sent to the server */
+              public static boolean handle(String message) {
+                  if (!message.startsWith(".") || message.startsWith("..")) return false;
+                  String body = message.substring(1).trim();
+                  if (body.isEmpty()) return false;
+
+                  String[] args = body.split("\\s+");
+                  switch (args[0].toLowerCase()) {
+                      case "help" -> help();
+                      case "snow" -> {
+                          boolean on = Snow.toggle();
+                          info("snow " + (on ? "§aon" : "§coff"));
+                          Hud.notify("Snow " + (on ? "ON" : "OFF"));
+                      }
+                      case "hud" -> hud(args);
+                      default -> info("Unknown command: ." + args[0] + " (try .help)");
+                  }
+                  return true;
+              }
+
+              private static void help() {
+                  info(".snow - snowfall on/off");
+                  info(".hud - list widgets, .hud <widget> - toggle one");
+                  info(".hud edit - move widgets (drag), right click = on/off");
+                  info(".hud theme <cyan|red|purple|green|gold|rainbow>");
+                  info(".hud scale <0.5-2>, .hud reset - default positions");
+              }
+
+              private static void hud(String[] args) {
+                  if (args.length < 2) {
+                      info("HUD widgets: " + Hud.status());
+                      info("Theme: " + String.join(", ", Hud.THEMES));
+                      info("Try .hud edit");
+                      return;
+                  }
+
+                  String sub = args[1].toLowerCase();
+                  switch (sub) {
+                      case "edit" -> {
+                          Hud.requestEditor();
+                          info("opening the editor...");
+                      }
+                      case "reset" -> {
+                          Hud.resetPositions();
+                          info("positions reset");
+                      }
+                      case "theme" -> {
+                          if (args.length < 3 || !Hud.setTheme(args[2])) {
+                              info("Themes: " + String.join(", ", Hud.THEMES));
+                          } else {
+                              info("theme " + args[2].toLowerCase());
+                              Hud.notify("Theme: " + args[2].toLowerCase());
+                          }
+                      }
+                      case "scale" -> {
+                          try {
+                              float value = Float.parseFloat(args[2].replace(',', '.'));
+                              Hud.setScale(value);
+                              info("scale " + Hud.getScale());
+                          } catch (RuntimeException e) {
+                              info("Usage: .hud scale <0.5-2>");
+                          }
+                      }
+                      default -> {
+                          Boolean now = Hud.toggle(sub);
+                          if (now == null) {
+                              info("No such widget: " + sub + " (try .hud)");
+                          } else {
+                              info(sub + (now ? " §aon" : " §coff"));
+                              Hud.notify(sub + (now ? " ON" : " OFF"));
+                          }
+                      }
+                  }
+              }
+
+              private static void info(String text) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  mc.inGameHud.getChatHud().addMessage(Text.literal("§7[§bWinter§7] §f" + text));
+              }
+          }
+          EOF_FILE
+      - name: Build
+        run: gradle build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winter-visuals-jar
+          path: build/libs/tutorgrief-winter-visuals-1.2.0.jar
